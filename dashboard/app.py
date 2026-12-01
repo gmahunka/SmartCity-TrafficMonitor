@@ -161,9 +161,12 @@ PAGE = """<!doctype html>
     function drawSelection() {
       const buckets = historyDate.value ? bucketsByDate.get(historyDate.value) ?? [] : allBuckets;
       const lines = series.map(line => ({...line, buckets}));
+      const now = Date.now() / 1000;
       const showLiveForecast = forecast && forecastSelection === historyDate.value
-        && forecast.date === dayKey(Date.now() / 1000);
-      const latest = showLiveForecast ? forecast.live ?? forecast.latest : null;
+        && forecast.date === dayKey(now);
+      const saved = showLiveForecast ? forecast.live ?? forecast.latest : null;
+      const last = saved?.points.at(-1);
+      const latest = last && now < last.timestamp + 300 ? saved : null;
       const mainForecastLines = [];
       if (latest) {
         const totals = buckets.map(bucket => ({
@@ -178,11 +181,10 @@ PAGE = """<!doctype html>
       empty.hidden = buckets.length !== 0 || latest !== null;
       drawChart(canvas, [...lines, ...mainForecastLines], 60);
       drawLegend(mainForecastLegend, mainForecastLines);
+      const liveStatus = showLiveForecast ? forecastMessage(latest) : "";
       mainForecastStatus.hidden = !showLiveForecast;
-      if (!mainForecastStatus.hidden) {
-        mainForecastStatus.textContent = forecastMessage(latest);
-      }
-      drawForecast();
+      mainForecastStatus.textContent = liveStatus;
+      drawForecast(liveStatus);
     }
 
     function dayKey(timestamp) {
@@ -336,7 +338,7 @@ PAGE = """<!doctype html>
       const model = modelName(forecast.model);
       const waiting = `Waiting for the counter's next ${model} forecast`;
       const labels = {
-        current: "Forecast shown as total vehicles per minute",
+        current: latest ? "Live forecast on the main chart · Total vehicles per minute" : waiting,
         insufficient: forecast.consecutive_minutes >= forecast.input_minutes ? waiting
           : `Next ${model} forecast needs ${forecast.input_minutes} consecutive completed minutes at a five-minute boundary (${forecast.consecutive_minutes}/${forecast.input_minutes} so far)`,
         training: `Waiting for ${model} training data · ${forecast.training_examples}/${forecast.minimum_training_examples} usable ${forecast.model === "prophet" ? "buckets" : "examples"}`,
@@ -350,9 +352,9 @@ PAGE = """<!doctype html>
       replayCutoff.setAttribute("aria-valuetext", replayTime.value);
     }
 
-    function drawForecast() {
+    function drawForecast(liveStatus) {
       replayWindowLabel.hidden = true;
-      if (forecastSelection !== historyDate.value) {
+      if (!forecast || forecastSelection !== historyDate.value) {
         drawLegend(forecastLegend, []);
         forecastModelPicker.hidden = true;
         forecastReplay.hidden = true;
@@ -373,9 +375,9 @@ PAGE = """<!doctype html>
       if (!replay) {
         drawLegend(forecastLegend, []);
         forecastCanvas.hidden = true;
-        forecastStatus.textContent = forecast?.status === "historical"
+        forecastStatus.textContent = liveStatus || (forecast.status === "historical"
           ? "No forecast for this date · Insufficient training or recent data"
-          : "Select a past date to replay a forecast.";
+          : "Select a past date to replay a forecast.");
         return;
       }
       const observed = [...forecast.actual, ...forecast.replay.following_day_actual];
