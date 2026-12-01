@@ -1,30 +1,22 @@
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-from data.db import fetch_completed_counts
+from data.db import connect, fetch_completed_counts, init_db, upsert_counts
 
 
 class CompletedCountsTests(unittest.TestCase):
     def test_excludes_current_minute(self) -> None:
-        conn = sqlite3.connect(":memory:")
-        conn.execute(
-            "CREATE TABLE traffic_counts ("
-            "timestamp INTEGER PRIMARY KEY, car_count INTEGER NOT NULL,"
-            "bus_count INTEGER NOT NULL, truck_count INTEGER NOT NULL,"
-            "motorcycle_count INTEGER NOT NULL, bicycle_count INTEGER NOT NULL)"
-        )
-        conn.executemany(
-            "INSERT INTO traffic_counts VALUES (?, ?, ?, ?, ?, ?)",
-            [(599, 1, 0, 0, 0, 0), (600, 2, 0, 0, 0, 0), (660, 3, 0, 0, 0, 0)],
-        )
-
-        self.assertEqual(
-            fetch_completed_counts(conn, current_timestamp=619),
-            [(599, 1, 0, 0, 0, 0)],
-        )
-        conn.close()
+        with closing(sqlite3.connect(":memory:")) as conn:
+            init_db(conn)
+            upsert_counts(conn, [(540, 1, 0, 0, 0, 0), (600, 2, 0, 0, 0, 0), (660, 3, 0, 0, 0, 0)])
+            self.assertEqual(
+                fetch_completed_counts(conn, current_timestamp=619),
+                [(540, 1, 0, 0, 0, 0)],
+            )
 
 
 class DashboardPageTests(unittest.TestCase):
@@ -33,8 +25,8 @@ class DashboardPageTests(unittest.TestCase):
 
         self.assertIn("<canvas", PAGE)
         self.assertIn("STREAM_URL", PAGE)
-        self.assertIn('fetch("/dashboard/data"', PAGE)
-        self.assertIn('fetch("/dashboard/clear"', PAGE)
+        self.assertIn('/dashboard/data?${cameraQuery}', PAGE)
+        self.assertIn('/dashboard/clear?${cameraQuery}', PAGE)
         self.assertIn("setInterval(refresh, 60000)", PAGE)
 
     def test_data_response_uses_database_rows(self) -> None:
@@ -43,16 +35,8 @@ class DashboardPageTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             db_path = Path(folder) / "traffic.db"
-            conn = sqlite3.connect(db_path)
-            conn.execute(
-                "CREATE TABLE traffic_counts ("
-                "timestamp INTEGER PRIMARY KEY, car_count INTEGER NOT NULL,"
-                "bus_count INTEGER NOT NULL, truck_count INTEGER NOT NULL,"
-                "motorcycle_count INTEGER NOT NULL, bicycle_count INTEGER NOT NULL)"
-            )
-            conn.execute("INSERT INTO traffic_counts VALUES (1, 4, 1, 0, 0, 2)")
-            conn.commit()
-            conn.close()
+            with closing(connect(db_path)) as conn:
+                upsert_counts(conn, [(1, 4, 1, 0, 0, 2)])
             app.state.db_path = db_path
 
             request = Request(
@@ -116,6 +100,103 @@ class DashboardPageTests(unittest.TestCase):
             self.assertEqual(error.exception.status_code, 403)
         finally:
             app.state.allow_clear = allow_clear
+
+
+class DashboardCameraTests(unittest.IsolatedAsyncioTestCase):
+    async def test_camera_selection_scopes_stream_counts_forecasts_and_clear(self) -> None:
+        from datetime import date
+
+        import httpx
+        from common.events import VehicleEvent
+        from dashboard.app import app
+        from data.db import insert_events, insert_forecast
+        from data.forecast import day_bounds
+
+        day = date(2024, 1, 1)
+        start, _ = day_bounds(day, app.state.time_zone)
+        cameras = {"cam1": "http://cv:8002/stream", "cam2": "http://cv-cam2:8002/stream"}
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"--test\r\nframe\r\n"
+
+        def upstream(request):
+            if request.url.host == "cv":
+                raise httpx.ConnectError("camera stopped", request=request)
+            self.assertEqual(str(request.url), cameras["cam2"])
+            return httpx.Response(200, headers={"Content-Type": "multipart/x-mixed-replace; boundary=test"},
+                                  stream=Stream())
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "traffic.db"
+            with closing(connect(path)) as conn:
+                for camera, count in (("cam1", 3), ("cam2", 8)):
+                    upsert_counts(conn, [(start + offset, count, 0, 0, 0, 0)
+                                         for offset in range(0, 300, 60)], camera=camera)
+                    insert_events(conn, [VehicleEvent(start, "car", camera=camera)])
+                    insert_forecast(conn, camera, start, [count], "ridge_ar")
+                conn.commit()
+
+            async with (
+                httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as relay,
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+            ):
+                with (
+                    patch.object(app.state, "db_path", path),
+                    patch.object(app.state, "camera_streams", cameras),
+                    patch.object(app.state, "stream_client", relay, create=True),
+                ):
+                    page = await client.get("/dashboard?camera=cam2")
+                    self.assertIn('value="cam2" selected', page.text)
+                    self.assertIn('src="/dashboard/stream/cam2"', page.text)
+                    for camera, count in (("cam1", 3), ("cam2", 8)):
+                        data = await client.get("/dashboard/data", params={"camera": camera} if camera == "cam2" else {})
+                        self.assertEqual(data.json()["buckets"][0]["car"], count)
+                        response = await client.get("/dashboard/forecast", params={
+                            "camera": camera, "date": day.isoformat(), "model": "ridge_ar",
+                        })
+                        self.assertEqual(response.json()["actual"], [{"timestamp": start, "count": count * 5}])
+                        self.assertEqual(response.json()["latest"]["points"][0]["count"], count)
+                    self.assertEqual((await client.get("/dashboard/stream/cam1")).status_code, 503)
+                    response = await client.get("/dashboard/stream/cam2")
+                    self.assertEqual(response.headers["content-type"], "multipart/x-mixed-replace; boundary=test")
+                    self.assertEqual(response.content, b"--test\r\nframe\r\n")
+                    self.assertEqual((await client.get("/dashboard/stream/unknown")).status_code, 404)
+                    self.assertEqual((await client.get("/dashboard/data?camera=unknown")).status_code, 404)
+                    cleared = await client.post("/dashboard/clear?camera=cam2")
+                    self.assertEqual(cleared.json(), {"status": "ok", "deleted_events": 1, "deleted_buckets": 5})
+                    self.assertEqual((await client.get("/dashboard/data?camera=cam2")).json()["buckets"], [])
+
+            with closing(connect(path)) as conn:
+                for table in ("traffic_events", "traffic_counts", "traffic_forecasts"):
+                    self.assertEqual(conn.execute(f"SELECT DISTINCT camera FROM {table}").fetchall(), [("cam1",)])
+
+
+class StreamDisconnectTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closes_upstream_when_viewer_disconnects(self):
+        import httpx
+        from starlette.requests import ClientDisconnect
+
+        from dashboard.app import CameraStream
+
+        class Stream(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                yield b"frame"
+
+            async def aclose(self):
+                self.closed = True
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                raise OSError("viewer disconnected")
+
+        stream = Stream()
+        response = CameraStream(httpx.Response(200, stream=stream), "multipart/x-mixed-replace; boundary=test")
+        with self.assertRaises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, send)
+        self.assertTrue(stream.closed)
 
 
 if __name__ == "__main__":

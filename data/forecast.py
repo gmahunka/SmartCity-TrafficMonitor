@@ -1,4 +1,4 @@
-"""Five-minute traffic forecasts for a database collecting one camera."""
+"""Five-minute traffic forecasts for a selected camera."""
 
 import sqlite3
 from bisect import bisect_left
@@ -7,10 +7,10 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from common.events import DEFAULT_CAMERA as DEFAULT_CAMERA
 from data.db import fetch_forecast_ranges, fetch_forecasts, fetch_minute_totals, insert_forecast
 from data.prophet_model import predict_prophet
 
-DEFAULT_CAMERA = "cam1"
 DEFAULT_TIME_ZONE = "Europe/Budapest"
 DEFAULT_FORECAST_MODEL = "prophet"
 FORECAST_MODELS = ("prophet", "ridge_ar")
@@ -152,17 +152,17 @@ def save_due_forecast(
         return False
     if fetch_forecasts(conn, camera, cutoff, cutoff + 1):
         return True
-    if len(fetch_minute_totals(conn, cutoff - LOOKBACK, cutoff)) < LOOKBACK // MINUTE:
+    if len(fetch_minute_totals(conn, cutoff - LOOKBACK, cutoff, camera=camera)) < LOOKBACK // MINUTE:
         return False
     start = cutoff - model_history(method)
-    totals = fetch_minute_totals(conn, start, cutoff)
+    totals = fetch_minute_totals(conn, start, cutoff, camera=camera)
     predictions = build_model(method, complete_buckets(totals)).predict(cutoff)
     if predictions is None:
         return False
     with conn:
         # Fit without a write lock, then reject a snapshot changed by late data or a clear.
         conn.execute("BEGIN IMMEDIATE")
-        if fetch_minute_totals(conn, start, cutoff) != totals:
+        if fetch_minute_totals(conn, start, cutoff, camera=camera) != totals:
             return False
         insert_forecast(conn, camera, cutoff, predictions, method)
     return True
@@ -265,7 +265,9 @@ def forecast_day(
     with conn:
         # Release the read snapshot before running any Prophet fits.
         conn.execute("BEGIN")
-        totals = fetch_minute_totals(conn, start - model_history(method), min(end + HORIZON, minute))
+        totals = fetch_minute_totals(
+            conn, start - model_history(method), min(end + HORIZON, minute), camera=camera,
+        )
         saved = fetch_forecasts(conn, camera, start - HORIZON + BUCKET, min(end, cutoff + 1))
         forecast_ranges = fetch_forecast_ranges(conn, camera)
     buckets = complete_buckets(totals)

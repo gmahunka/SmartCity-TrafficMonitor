@@ -12,17 +12,26 @@ x-traffic: &traffic
       max-size: 10m
       max-file: "3"
 
+x-cv: &cv
+  <<: *traffic
+  image: smartcity-trafficmonitor/cv:local
+  stop_grace_period: 40s
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3).close()"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 60s
+
 services:
   cv:
-    <<: *traffic
-    image: smartcity-trafficmonitor/cv:local
-    stop_grace_period: 40s
+    <<: *cv
     command:
       - python
       - -m
       - cv.run
-      - "--url=${TRAFFIC_SOURCE:?Set TRAFFIC_SOURCE in .env}"
-      - "--db=/var/lib/traffic/traffic.db"
+      - "--url=${TRAFFIC_SOURCE_CAM1:?Set TRAFFIC_SOURCE_CAM1 in .env}"
+      - "--db=/var/lib/traffic/traffic-multicam.db"
       - "--camera=${TRAFFIC_CAMERA:-cam1}"
       - "--forecast-model=${TRAFFIC_FORECAST_MODEL:-prophet}"
       - "--model=/app/yolo26n.pt"
@@ -30,14 +39,23 @@ services:
       - "--max-fps=${TRAFFIC_MAX_FPS:-30}"
       - "--max-height=${TRAFFIC_MAX_HEIGHT:-720}"
       - "--stream-host=0.0.0.0"
-    ports:
-      - "${TRAFFIC_BIND_IP:-127.0.0.1}:8002:8002"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3).close()"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
+
+  cv-cam2:
+    <<: *cv
+    profiles: [cam2]
+    command:
+      - python
+      - -m
+      - cv.run
+      - "--url=${TRAFFIC_SOURCE_CAM2:-}"
+      - "--db=/var/lib/traffic/traffic-multicam.db"
+      - "--camera=cam2"
+      - "--forecast-model=${TRAFFIC_FORECAST_MODEL:-prophet}"
+      - "--model=/app/yolo26n.pt"
+      - "--device=cpu"
+      - "--max-fps=${TRAFFIC_MAX_FPS:-30}"
+      - "--max-height=${TRAFFIC_MAX_HEIGHT:-720}"
+      - "--stream-host=0.0.0.0"
 
   dashboard:
     <<: *traffic
@@ -47,11 +65,12 @@ services:
       - -m
       - dashboard.app
       - "--host=0.0.0.0"
-      - "--db=/var/lib/traffic/traffic.db"
+      - "--db=/var/lib/traffic/traffic-multicam.db"
       - "--camera=${TRAFFIC_CAMERA:-cam1}"
       - "--forecast-model=${TRAFFIC_FORECAST_MODEL:-prophet}"
       - "--timezone=${TRAFFIC_TIMEZONE:-Europe/Budapest}"
-      - "--stream-url=${TRAFFIC_STREAM_URL:-http://127.0.0.1:8002/stream}"
+      - "--stream-url=http://cv:8002/stream"
+      - "--camera-stream=${TRAFFIC_SOURCE_CAM2:+cam2=http://cv-cam2:8002/stream}"
       - "--allow-clear=${TRAFFIC_ALLOW_CLEAR:-false}"
     ports:
       - "${TRAFFIC_BIND_IP:-127.0.0.1}:8001:8001"

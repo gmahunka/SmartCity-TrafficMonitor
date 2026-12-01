@@ -31,3 +31,10 @@ The local database inspected during planning contained 73 stored minute buckets 
 - [ ] Verify that the two feeds have independent counts and forecasts. Disconnect one feed and confirm that its status changes while the other feed continues collecting.
 
 **Done when** two configured locations can be monitored independently from the map.
+
+### Configure streams at runtime
+
+- [ ] Define ten worker slots in Docker Compose. Use the same CV image for every slot, run one container per active camera, and leave unused slots stopped. Keep one shared dashboard.
+- [ ] Let a dashboard administrator assign a unique, stable camera ID and source URL to a slot, update its URL, or disable it. Save the configuration so assignments survive a restart.
+- [ ] Start or restart only the affected worker when its configuration is saved. Update the dashboard's camera list and route each camera ID to its worker's annotated stream without restarting the dashboard. Preserve stored counts and forecasts when the URL changes for an existing camera ID.
+- [ ] Verify that adding or updating a camera from the dashboard takes effect while another camera keeps collecting. Check that assignments survive a restart and measure how many simultaneous feeds the host can sustain.

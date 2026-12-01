@@ -23,7 +23,8 @@ COPY common/ common/
 COPY cv/ cv/
 COPY dashboard/ dashboard/
 COPY data/ data/
-RUN pip install --no-cache-dir . && pip check
+RUN --mount=type=cache,target=/root/.cache/pip \
+    PIP_DEFAULT_TIMEOUT=1000 PIP_RETRIES=8 pip install . && pip check
 COPY yolo26n.pt ./
 
 ENV HOME=/home/traffic

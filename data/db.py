@@ -4,7 +4,9 @@ import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / "traffic.db"
+from common.events import DEFAULT_CAMERA
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "traffic-multicam.db"
 RICH_TYPES = ("car", "bus", "truck", "motorcycle", "bicycle")
 _COUNT_COLUMNS = {
     "car": "car_count",
@@ -16,12 +18,14 @@ _COUNT_COLUMNS = {
 
 _CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS traffic_counts (
-    timestamp INTEGER PRIMARY KEY,
+    camera TEXT NOT NULL,
+    timestamp INTEGER NOT NULL,
     car_count INTEGER NOT NULL DEFAULT 0,
     bus_count INTEGER NOT NULL DEFAULT 0,
     truck_count INTEGER NOT NULL DEFAULT 0,
     motorcycle_count INTEGER NOT NULL DEFAULT 0,
-    bicycle_count INTEGER NOT NULL DEFAULT 0
+    bicycle_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (camera, timestamp)
 )
 """
 _CREATE_EVENTS = """
@@ -63,12 +67,14 @@ def connect_readonly(db_path: Path) -> sqlite3.Connection:
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(traffic_counts)")}
+    if columns and "camera" not in columns:
+        raise sqlite3.DatabaseError(
+            "Legacy traffic counts have no camera ID. Use a fresh --db path for multi-camera collection."
+        )
     conn.execute(_CREATE_TABLE)
-    _ensure_columns(conn, "traffic_counts", {
-        column: "INTEGER NOT NULL DEFAULT 0"
-        for column in ("truck_count", "motorcycle_count", "bicycle_count")
-    })
     conn.execute(_CREATE_EVENTS)
+    conn.execute("CREATE INDEX IF NOT EXISTS traffic_events_by_camera ON traffic_events (camera)")
     conn.execute(_CREATE_FORECASTS)
     _ensure_columns(conn, "traffic_forecasts", {
         "horizon_buckets": "INTEGER NOT NULL DEFAULT 3",
@@ -86,7 +92,7 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str
         try:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
         except sqlite3.OperationalError:
-            # The runner and dashboard can open the same legacy database together.
+            # Another worker may have added this column after the schema check.
             if column not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
                 raise
 
@@ -95,18 +101,22 @@ def init_db(conn: sqlite3.Connection) -> None:
     _ensure_schema(conn)
 
 
-def clear_db(conn: sqlite3.Connection) -> None:
-    conn.execute("DELETE FROM traffic_events")
-    conn.execute("DELETE FROM traffic_counts")
-    conn.execute("DELETE FROM traffic_forecasts")
-    conn.commit()
+def clear_db(conn: sqlite3.Connection, *, camera: str | None = None) -> tuple[int, int]:
+    where, params = ("", ()) if camera is None else (" WHERE camera = ?", (camera,))
+    with conn:
+        events = conn.execute("DELETE FROM traffic_events" + where, params).rowcount
+        buckets = conn.execute("DELETE FROM traffic_counts" + where, params).rowcount
+        conn.execute("DELETE FROM traffic_forecasts" + where, params)
+    return events, buckets
 
 
-def fetch_minute_totals(conn: sqlite3.Connection, start: int, end: int) -> dict[int, int]:
+def fetch_minute_totals(
+    conn: sqlite3.Connection, start: int, end: int, *, camera: str = DEFAULT_CAMERA,
+) -> dict[int, int]:
     return dict(conn.execute(
         "SELECT timestamp, car_count + bus_count + truck_count + motorcycle_count + bicycle_count"
-        " FROM traffic_counts WHERE timestamp >= ? AND timestamp < ? AND timestamp % 60 = 0",
-        (start, end),
+        " FROM traffic_counts WHERE camera = ? AND timestamp >= ? AND timestamp < ? AND timestamp % 60 = 0",
+        (camera, start, end),
     ))
 
 
@@ -145,12 +155,14 @@ def fetch_forecast_ranges(conn: sqlite3.Connection, camera: str) -> list[tuple[i
 def insert_counts(
     conn: sqlite3.Connection,
     rows: Iterable[Sequence[int]],
+    *,
+    camera: str = DEFAULT_CAMERA,
 ) -> None:
     conn.executemany(
         "INSERT INTO traffic_counts "
-        "(timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (_to_rich_row(row) for row in rows),
+        "(camera, timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ((camera, *_to_rich_row(row)) for row in rows),
     )
     conn.commit()
 
@@ -180,72 +192,73 @@ def upsert_counts(
     conn: sqlite3.Connection,
     rows: Iterable[Sequence[int]],
     *,
+    camera: str = DEFAULT_CAMERA,
     commit: bool = True,
 ) -> None:
     conn.executemany(
         "INSERT INTO traffic_counts "
-        "(timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count)"
-        " VALUES (?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(timestamp) DO UPDATE SET"
+        "(camera, timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(camera, timestamp) DO UPDATE SET"
         " car_count = car_count + excluded.car_count,"
         " bus_count = bus_count + excluded.bus_count,"
         " truck_count = truck_count + excluded.truck_count,"
         " motorcycle_count = motorcycle_count + excluded.motorcycle_count,"
         " bicycle_count = bicycle_count + excluded.bicycle_count",
-        (_to_rich_row(row) for row in rows),
+        ((camera, *_to_rich_row(row)) for row in rows),
     )
     if commit:
         conn.commit()
 
 
-def fetch_counts(conn: sqlite3.Connection) -> list[tuple[int, int, int, int, int, int]]:
+def fetch_counts(
+    conn: sqlite3.Connection, *, camera: str = DEFAULT_CAMERA,
+) -> list[tuple[int, int, int, int, int, int]]:
     return conn.execute(
         "SELECT timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count"
-        " FROM traffic_counts ORDER BY timestamp"
+        " FROM traffic_counts WHERE camera = ? ORDER BY timestamp",
+        (camera,),
     ).fetchall()
 
 
 def fetch_rich_counts(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection, *, camera: str = DEFAULT_CAMERA,
 ) -> list[tuple[int, int, int, int, int, int]]:
     _ensure_schema(conn)
-    return conn.execute(
-        "SELECT timestamp, car_count, bus_count, truck_count, motorcycle_count, "
-        "bicycle_count FROM traffic_counts ORDER BY timestamp"
-    ).fetchall()
+    return fetch_counts(conn, camera=camera)
 
 
 def fetch_completed_counts(
     conn: sqlite3.Connection,
     current_timestamp: int | None = None,
+    *,
+    camera: str = DEFAULT_CAMERA,
 ) -> list[tuple[int, int, int, int, int, int]]:
     """Return minute buckets that ended before the current minute."""
     now = int(time.time()) if current_timestamp is None else current_timestamp
     current_minute = now - now % 60
     return conn.execute(
         "SELECT timestamp, car_count, bus_count, truck_count, motorcycle_count, bicycle_count"
-        " FROM traffic_counts WHERE timestamp < ? ORDER BY timestamp",
-        (current_minute,),
+        " FROM traffic_counts WHERE camera = ? AND timestamp < ? ORDER BY timestamp",
+        (camera, current_minute),
     ).fetchall()
 
 
 def fetch_completed_rich_counts(
     conn: sqlite3.Connection,
     current_timestamp: int | None = None,
+    *,
+    camera: str = DEFAULT_CAMERA,
 ) -> list[tuple[int, int, int, int, int, int]]:
     _ensure_schema(conn)
-    now = int(time.time()) if current_timestamp is None else current_timestamp
-    current_minute = now - now % 60
-    return conn.execute(
-        "SELECT timestamp, car_count, bus_count, truck_count, motorcycle_count, "
-        "bicycle_count FROM traffic_counts WHERE timestamp < ? ORDER BY timestamp",
-        (current_minute,),
-    ).fetchall()
+    return fetch_completed_counts(conn, current_timestamp, camera=camera)
 
 
 def fetch_buckets(
     conn: sqlite3.Connection,
     timestamps: Sequence[int],
+    *,
+    camera: str = DEFAULT_CAMERA,
 ) -> list[tuple[int, int, int, int, int, int]]:
     if not timestamps:
         return []
@@ -254,9 +267,9 @@ def fetch_buckets(
     return conn.execute(
         "SELECT timestamp, car_count, bus_count, truck_count, motorcycle_count, "
         "bicycle_count"
-        f" FROM traffic_counts WHERE timestamp IN ({placeholders})"
+        f" FROM traffic_counts WHERE camera = ? AND timestamp IN ({placeholders})"
         " ORDER BY timestamp",
-        tuple(timestamps),
+        (camera, *timestamps),
     ).fetchall()
 
 

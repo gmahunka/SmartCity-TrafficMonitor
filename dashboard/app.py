@@ -1,5 +1,7 @@
 import argparse
+import asyncio
 import json
+import re
 import sqlite3
 import time
 from contextlib import asynccontextmanager, closing
@@ -9,12 +11,17 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
-from data.db import DEFAULT_DB_PATH, clear_db, connect, connect_readonly, fetch_completed_rich_counts
-from data.forecast import DEFAULT_CAMERA, DEFAULT_FORECAST_MODEL, DEFAULT_TIME_ZONE, FORECAST_MODELS, forecast_day
+from common.events import DEFAULT_CAMERA
+from data.db import DEFAULT_DB_PATH, clear_db, connect, connect_readonly, fetch_completed_counts
+from data.forecast import DEFAULT_FORECAST_MODEL, DEFAULT_TIME_ZONE, FORECAST_MODELS, forecast_day
+
+DEFAULT_STREAM_URL = "http://127.0.0.1:8002/stream"
 
 PAGE = """<!doctype html>
 <html lang="en">
@@ -53,10 +60,16 @@ PAGE = """<!doctype html>
 <body>
   <main>
     <h1>Traffic monitor</h1>
+    <form class="history-control" id="camera-form" action="/dashboard" method="get">
+      <label for="camera">Camera</label>
+      <select id="camera" name="camera">CAMERA_OPTIONS</select>
+      <noscript><button type="submit">Switch camera</button></noscript>
+    </form>
     <section class="panel">
       <div class="meta" id="status">Loading…</div>
       CLEAR_ACTION
-      <img class="stream" src="STREAM_URL" alt="Live annotated traffic stream">
+      <img id="camera-stream" class="stream" src="STREAM_URL" alt="Live annotated traffic stream">
+      <div id="stream-status" class="meta" role="status" hidden>Live stream unavailable. Reload to reconnect.</div>
       <div class="history-control">
         <label for="history-date">Date</label>
         <select id="history-date" disabled><option value="">All dates</option></select>
@@ -93,6 +106,15 @@ PAGE = """<!doctype html>
     </section>
   </main>
   <script>
+    const cameraForm = document.getElementById("camera-form");
+    const cameraPicker = document.getElementById("camera");
+    const camera = cameraPicker.value;
+    const cameraQuery = new URLSearchParams({ camera });
+    cameraPicker.addEventListener("change", () => cameraForm.requestSubmit());
+    const cameraStream = document.getElementById("camera-stream");
+    const showStreamError = () => { document.getElementById("stream-status").hidden = false; };
+    cameraStream.addEventListener("error", showStreamError);
+    if (cameraStream.complete && !cameraStream.naturalWidth) showStreamError();
     const canvas = document.getElementById("chart");
     const status = document.getElementById("status");
     const empty = document.getElementById("empty");
@@ -375,7 +397,7 @@ PAGE = """<!doctype html>
     async function refreshForecast(selection = historyDate.value, cutoff = "") {
       const request = ++forecastRequest;
       try {
-        const params = new URLSearchParams();
+        const params = new URLSearchParams(cameraQuery);
         if (selection) params.set("date", selection);
         params.set("model", selectedReplayModel);
         if (cutoff) params.set("replay_cutoff", cutoff);
@@ -395,7 +417,7 @@ PAGE = """<!doctype html>
     async function refresh() {
       const request = ++historyRequest;
       try {
-        const response = await fetch("/dashboard/data", { cache: "no-store" });
+        const response = await fetch(`/dashboard/data?${cameraQuery}`, { cache: "no-store" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         if (request !== historyRequest) return;
@@ -408,13 +430,13 @@ PAGE = """<!doctype html>
       await refreshForecast(historyDate.value, selectedReplayCutoff);
     }
     clearButton?.addEventListener("click", async () => {
-      if (!window.confirm("Clear all stored traffic events, minute counts, and forecasts?")) return;
+      if (!window.confirm(`Clear stored traffic events, minute counts, and forecasts for ${camera}?`)) return;
       clearButton.disabled = true;
       try {
-        const response = await fetch("/dashboard/clear", { method: "POST" });
+        const response = await fetch(`/dashboard/clear?${cameraQuery}`, { method: "POST" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
-        status.textContent = `Database cleared · ${data.deleted_events} events and ${data.deleted_buckets} minute buckets removed`;
+        status.textContent = `${camera} cleared · ${data.deleted_events} events and ${data.deleted_buckets} minute buckets removed`;
         ++historyRequest;
         ++forecastRequest;
         forecast = null;
@@ -448,7 +470,7 @@ PAGE = """<!doctype html>
 </body>
 </html>"""
 
-CLEAR_ACTION = '<div class="actions"><button id="clear-db" type="button">Clear database</button></div>'
+CLEAR_ACTION = '<div class="actions"><button id="clear-db" type="button">Clear camera data</button></div>'
 
 
 @asynccontextmanager
@@ -457,13 +479,15 @@ async def lifespan(app: FastAPI):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)):
         pass
-    yield
+    async with httpx.AsyncClient(timeout=httpx.Timeout(15, connect=3), trust_env=False) as client:
+        app.state.stream_client = client
+        yield
 
 
 app = FastAPI(title="Traffic dashboard", lifespan=lifespan)
 app.state.db_path = DEFAULT_DB_PATH
-app.state.stream_url = "http://127.0.0.1:8002/stream"
 app.state.camera = DEFAULT_CAMERA
+app.state.camera_streams = {DEFAULT_CAMERA: DEFAULT_STREAM_URL}
 app.state.time_zone = ZoneInfo(DEFAULT_TIME_ZONE)
 app.state.forecast_model = DEFAULT_FORECAST_MODEL
 app.state.allow_clear = True
@@ -473,13 +497,66 @@ def format_datetime(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _selected_camera(app: FastAPI, camera: str | None) -> str:
+    selected = app.state.camera if camera is None else camera
+    if selected not in app.state.camera_streams:
+        raise HTTPException(status_code=404, detail="Unknown camera")
+    return selected
+
+
 @app.get("/dashboard", response_class=HTMLResponse)
-def dashboard() -> str:
+def dashboard(camera: str | None = None) -> str:
+    selected = _selected_camera(app, camera)
+    options = "".join(
+        f'<option value="{escape(camera_id)}"{" selected" if camera_id == selected else ""}>'
+        f'{escape(camera_id)}</option>'
+        for camera_id in app.state.camera_streams
+    )
     return (
         PAGE.replace("CLEAR_ACTION", CLEAR_ACTION if app.state.allow_clear else "")
         .replace("FORECAST_TIME_ZONE", json.dumps(app.state.time_zone.key))
-        .replace("STREAM_URL", escape(app.state.stream_url, quote=True))
+        .replace("STREAM_URL", f"/dashboard/stream/{escape(selected)}")
+        .replace("CAMERA_OPTIONS", options)
     )
+
+
+class CameraStream(StreamingResponse):
+    def __init__(self, upstream: httpx.Response, content_type: str):
+        self.upstream = upstream
+        super().__init__(self._chunks(), media_type=content_type, headers={"Cache-Control": "no-store"})
+
+    async def _chunks(self):
+        try:
+            async for chunk in self.upstream.aiter_raw():
+                yield chunk
+        except httpx.RequestError:
+            # An upstream that disconnects after headers were sent ends the response.
+            return
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await asyncio.shield(self.upstream.aclose())
+
+
+@app.get("/dashboard/stream/{camera}", response_class=StreamingResponse)
+async def dashboard_stream(request: Request, camera: str) -> StreamingResponse:
+    camera = _selected_camera(request.app, camera)
+    state = request.app.state
+    client: httpx.AsyncClient = state.stream_client
+    upstream_request = client.build_request(
+        "GET", state.camera_streams[camera], headers={"Accept-Encoding": "identity"},
+    )
+    try:
+        upstream = await client.send(upstream_request, stream=True)
+    except httpx.RequestError as error:
+        raise HTTPException(status_code=503, detail="Camera stream unavailable") from error
+    content_type = upstream.headers.get("content-type", "")
+    if not upstream.is_success or not content_type.lower().startswith("multipart/x-mixed-replace;"):
+        await upstream.aclose()
+        raise HTTPException(status_code=503, detail="Camera stream unavailable")
+    return CameraStream(upstream, content_type)
 
 
 @app.get("/health")
@@ -493,12 +570,10 @@ def health(request: Request) -> dict:
 
 
 @app.get("/dashboard/data")
-def dashboard_data(request: Request) -> dict:
-    conn = connect(request.app.state.db_path)
-    try:
-        rows = fetch_completed_rich_counts(conn)
-    finally:
-        conn.close()
+def dashboard_data(request: Request, camera: str | None = None) -> dict:
+    camera = _selected_camera(request.app, camera)
+    with closing(connect_readonly(request.app.state.db_path)) as conn:
+        rows = fetch_completed_counts(conn, camera=camera)
     return {
         "buckets": [
             {
@@ -521,33 +596,29 @@ def dashboard_forecast(
     day: date | None = Query(default=None, alias="date"),
     replay_cutoff: int | None = None,
     model: Literal["prophet", "ridge_ar"] = DEFAULT_FORECAST_MODEL,
+    camera: str | None = None,
 ) -> dict:
     state = request.app.state
-    conn = connect(state.db_path)
+    camera = _selected_camera(request.app, camera)
     try:
-        return forecast_day(
-            conn, state.camera, state.time_zone, int(time.time()), day, replay_cutoff,
-            live_method=state.forecast_model, replay_method=model,
-        )
+        with closing(connect_readonly(state.db_path)) as conn:
+            return forecast_day(
+                conn, camera, state.time_zone, int(time.time()), day, replay_cutoff,
+                live_method=state.forecast_model, replay_method=model,
+            )
     except (ValueError, OverflowError) as error:
         raise HTTPException(status_code=422, detail="Unsupported forecast date") from error
     except (ImportError, RuntimeError) as error:
         raise HTTPException(status_code=503, detail="Forecast model unavailable") from error
-    finally:
-        conn.close()
 
 
 @app.post("/dashboard/clear")
-def dashboard_clear(request: Request) -> dict:
+def dashboard_clear(request: Request, camera: str | None = None) -> dict:
     if not request.app.state.allow_clear:
         raise HTTPException(status_code=403, detail="Clearing the database is disabled")
-    conn = connect(request.app.state.db_path)
-    try:
-        deleted_events = conn.execute("SELECT COUNT(*) FROM traffic_events").fetchone()[0]
-        deleted_buckets = conn.execute("SELECT COUNT(*) FROM traffic_counts").fetchone()[0]
-        clear_db(conn)
-    finally:
-        conn.close()
+    camera = _selected_camera(request.app, camera)
+    with closing(connect(request.app.state.db_path)) as conn:
+        deleted_events, deleted_buckets = clear_db(conn, camera=camera)
     return {"status": "ok", "deleted_events": deleted_events, "deleted_buckets": deleted_buckets}
 
 
@@ -559,11 +630,29 @@ def main() -> None:
     parser.add_argument("--camera", default=DEFAULT_CAMERA)
     parser.add_argument("--forecast-model", choices=FORECAST_MODELS, default=DEFAULT_FORECAST_MODEL)
     parser.add_argument("--timezone", default=DEFAULT_TIME_ZONE)
-    parser.add_argument("--stream-url", default="http://127.0.0.1:8002/stream")
+    parser.add_argument("--stream-url", default=DEFAULT_STREAM_URL, help="Default camera's upstream HTTP URL")
+    parser.add_argument("--camera-stream", action="append", default=[], metavar="ID=URL")
     parser.add_argument("--allow-clear", choices=("true", "false"), default="true")
     args = parser.parse_args()
+    entries = [(args.camera, args.stream_url)]
+    for entry in filter(None, args.camera_stream):
+        camera, _, stream_url = entry.partition("=")
+        entries.append((camera, stream_url))
+    camera_streams = {}
+    for camera, stream_url in entries:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", camera):
+            parser.error("Camera IDs must start with a letter or digit and use only letters, digits, dots, dashes, and underscores")
+        if camera in camera_streams:
+            parser.error(f"Duplicate camera ID: {camera}")
+        try:
+            url = httpx.URL(stream_url)
+        except httpx.InvalidURL:
+            parser.error(f"Invalid upstream URL for {camera}")
+        if url.scheme not in ("http", "https") or not url.host:
+            parser.error(f"Camera {camera} requires an absolute HTTP or HTTPS upstream URL")
+        camera_streams[camera] = url
     app.state.db_path = args.db
-    app.state.stream_url = args.stream_url
+    app.state.camera_streams = camera_streams
     app.state.camera = args.camera
     app.state.forecast_model = args.forecast_model
     app.state.allow_clear = args.allow_clear == "true"
@@ -571,7 +660,7 @@ def main() -> None:
         app.state.time_zone = ZoneInfo(args.timezone)
     except ZoneInfoNotFoundError:
         parser.error(f"Unknown time zone: {args.timezone}")
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

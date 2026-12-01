@@ -64,6 +64,7 @@ class ForecastTests(unittest.TestCase):
                 for index, start in enumerate(range(cutoff - TRAINING_SPAN, cutoff, BUCKET)):
                     add_counts(conn, start, start + BUCKET, count=index + 1)
                 self.assertTrue(save_due_forecast(conn, CAMERA, cutoff + 1))
+                self.assertFalse(save_due_forecast(conn, "cam2", cutoff + 1))
                 view = forecast_day(conn, CAMERA, ZONE, cutoff + 1, yesterday)
                 self.assertEqual(view["latest"]["method"], "prophet")
                 self.assertEqual([point["timestamp"] for point in view["latest"]["points"]], [cutoff])

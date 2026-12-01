@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+DEFAULT_CAMERA = "cam1"
 VEHICLE_TYPES = ("car", "bus", "truck", "motorcycle", "bicycle")
 
 
@@ -7,7 +8,7 @@ VEHICLE_TYPES = ("car", "bus", "truck", "motorcycle", "bicycle")
 class VehicleEvent:
     timestamp: int
     vehicle_type: str
-    camera: str = "cam1"
+    camera: str = DEFAULT_CAMERA
     track_id: int | None = None
     confidence: float | None = None
     direction: str | None = None

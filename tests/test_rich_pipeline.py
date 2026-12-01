@@ -1,7 +1,10 @@
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 from common.events import VehicleEvent
 from cv.detector import CounterConfig, TrackCounter
@@ -50,11 +53,46 @@ class RichEventTests(unittest.TestCase):
             try:
                 written = _flush(conn, [
                     VehicleEvent(timestamp=120, vehicle_type="bicycle"),
+                    VehicleEvent(timestamp=125, vehicle_type="car", camera="cam2"),
                 ])
-                self.assertEqual(written, 1)
+                self.assertEqual(written, 2)
                 self.assertEqual(fetch_rich_counts(conn), [(120, 0, 0, 0, 0, 1)])
+                self.assertEqual(fetch_rich_counts(conn, camera="cam2"), [(120, 1, 0, 0, 0, 0)])
             finally:
                 conn.close()
+
+    def test_workers_write_to_the_same_minute_concurrently(self) -> None:
+        ready = Barrier(2, timeout=5)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "traffic-multicam.db"
+
+            def write(camera, event_count):
+                with closing(connect(path)) as conn:
+                    ready.wait()
+                    for _ in range(event_count):
+                        _flush(conn, [VehicleEvent(120, "car", camera=camera)])
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first = workers.submit(write, "cam1", 10)
+                second = workers.submit(write, "cam2", 15)
+                first.result()
+                second.result()
+
+            with closing(connect(path)) as conn:
+                self.assertEqual(fetch_rich_counts(conn), [(120, 10, 0, 0, 0, 0)])
+                self.assertEqual(fetch_rich_counts(conn, camera="cam2"), [(120, 15, 0, 0, 0, 0)])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM traffic_events").fetchone(), (25,))
+
+    def test_legacy_counts_are_preserved_if_opened_by_mistake(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "traffic.db"
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("CREATE TABLE traffic_counts (timestamp INTEGER PRIMARY KEY, car_count, bus_count)")
+                conn.execute("INSERT INTO traffic_counts VALUES (120, 2, 3)")
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "Use a fresh --db path"):
+                connect(path)
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertEqual(conn.execute("SELECT * FROM traffic_counts").fetchall(), [(120, 2, 3)])
 
     def test_cv_flush_rolls_back_events_if_count_write_fails(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -117,16 +155,8 @@ class RichEventTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "traffic.db"
-            conn = sqlite3.connect(path)
-            conn.execute(
-                "CREATE TABLE traffic_counts ("
-                "timestamp INTEGER PRIMARY KEY, car_count INTEGER NOT NULL,"
-                "bus_count INTEGER NOT NULL, truck_count INTEGER NOT NULL,"
-                "motorcycle_count INTEGER NOT NULL, bicycle_count INTEGER NOT NULL)"
-            )
-            conn.execute("INSERT INTO traffic_counts VALUES (1, 4, 1, 0, 0, 2)")
-            conn.commit()
-            conn.close()
+            with closing(connect(path)) as conn:
+                upsert_counts(conn, [(1, 4, 1, 0, 0, 2)])
             app.state.db_path = path
             request = Request(
                 {

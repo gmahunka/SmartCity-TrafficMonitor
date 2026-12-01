@@ -5,7 +5,7 @@ import queue
 import signal
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -13,10 +13,9 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from common.events import VEHICLE_TYPES, VehicleEvent
+from common.events import DEFAULT_CAMERA, VEHICLE_TYPES, VehicleEvent
 from data.db import DEFAULT_DB_PATH, connect, insert_events, upsert_counts
 from data.forecast import (
-    DEFAULT_CAMERA,
     DEFAULT_FORECAST_MODEL,
     FORECAST_MODELS,
     forecast_cutoff,
@@ -80,16 +79,17 @@ class WallClock:
 def _flush(conn, events: list[VehicleEvent]) -> int:
     if not events:
         return 0
-    buckets: dict[int, Counter] = {}
+    buckets: dict[str, dict[int, Counter]] = defaultdict(lambda: defaultdict(Counter))
     for event in events:
-        buckets.setdefault(event.minute, Counter())[event.vehicle_type] += 1
-    rows = [
-        (minute * 60, *(counts[vehicle_type] for vehicle_type in VEHICLE_TYPES))
-        for minute, counts in sorted(buckets.items())
-    ]
+        buckets[event.camera][event.minute][event.vehicle_type] += 1
     with conn:
         insert_events(conn, events, commit=False)
-        upsert_counts(conn, rows, commit=False)
+        for camera, minutes in buckets.items():
+            rows = (
+                (minute * 60, *(counts[vehicle_type] for vehicle_type in VEHICLE_TYPES))
+                for minute, counts in minutes.items()
+            )
+            upsert_counts(conn, rows, camera=camera, commit=False)
     return len(events)
 
 
@@ -202,7 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stream-host", default="127.0.0.1")
     parser.add_argument("--stream-port", type=int, default=8002)
     parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not args.url.strip():
+        parser.error("--url must specify a camera source")
+    return args
 
 
 def main() -> None:
