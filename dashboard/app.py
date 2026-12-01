@@ -45,6 +45,8 @@ PAGE = """<!doctype html>
     .stream { background: #111827; border-radius: 8px; display: block; margin-bottom: 20px; max-height: 560px; object-fit: contain; width: 100%; }
     .history-control { align-items: center; display: flex; font-size: .875rem; gap: 8px; margin-bottom: 12px; }
     .history-control[hidden] { display: none; }
+    #forecast-replay { flex-wrap: wrap; }
+    #replay-cutoff { flex: 1 1 180px; min-width: 0; }
     select { background: #111827; border: 1px solid #4b5563; border-radius: 6px; color: inherit; font: inherit; padding: 6px 8px; }
     canvas { display: block; height: 420px; max-width: 100%; width: 100%; }
     canvas[hidden] { display: none; }
@@ -98,7 +100,8 @@ PAGE = """<!doctype html>
       </div>
       <div id="forecast-replay" class="history-control" hidden>
         <label for="replay-cutoff">Forecast start</label>
-        <select id="replay-cutoff"></select>
+        <input id="replay-cutoff" type="range" min="0" max="0" step="1" value="0">
+        <output id="replay-time" for="replay-cutoff"></output>
       </div>
       <div class="meta" id="replay-window" role="status" hidden></div>
       <canvas id="forecast-chart" aria-label="Observed and forecast total vehicles per five minutes" role="img" hidden></canvas>
@@ -130,6 +133,7 @@ PAGE = """<!doctype html>
     const forecastModelPicker = document.getElementById("forecast-model-picker");
     const forecastModel = document.getElementById("forecast-model");
     const replayCutoff = document.getElementById("replay-cutoff");
+    const replayTime = document.getElementById("replay-time");
     const timeZone = FORECAST_TIME_ZONE;
     const dateFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone });
     const calendarFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
@@ -157,22 +161,26 @@ PAGE = """<!doctype html>
     function drawSelection() {
       const buckets = historyDate.value ? bucketsByDate.get(historyDate.value) ?? [] : allBuckets;
       const lines = series.map(line => ({...line, buckets}));
-      const matchesSelection = forecast && forecastSelection === historyDate.value;
-      const projections = matchesSelection ? savedProjections(forecast.live ?? forecast.latest) : [];
-      const mainForecastLines = projections.map(projection => forecastLine(projection, 1));
-      if (projections.length) {
+      const showLiveForecast = forecast && forecastSelection === historyDate.value
+        && forecast.date === dayKey(Date.now() / 1000);
+      const latest = showLiveForecast ? forecast.live ?? forecast.latest : null;
+      const mainForecastLines = [];
+      if (latest) {
         const totals = buckets.map(bucket => ({
           timestamp: bucket.timestamp,
           count: series.reduce((count, vehicle) => count + bucket[vehicle.key], 0)
         }));
-        mainForecastLines.unshift({key: "count", color: "#e5e7eb", buckets: totals, label: "Observed total"});
+        mainForecastLines.push(
+          {key: "count", color: "#e5e7eb", buckets: totals, label: "Observed total"},
+          forecastLine({value: latest, color: "#38bdf8", dash: [8, 4]}, 1)
+        );
       }
-      empty.hidden = buckets.length !== 0 || projections.length !== 0;
+      empty.hidden = buckets.length !== 0 || latest !== null;
       drawChart(canvas, [...lines, ...mainForecastLines], 60);
       drawLegend(mainForecastLegend, mainForecastLines);
-      mainForecastStatus.hidden = !matchesSelection || forecast.date !== forecast.today;
+      mainForecastStatus.hidden = !showLiveForecast;
       if (!mainForecastStatus.hidden) {
-        mainForecastStatus.textContent = forecastMessage("Forecast shown as total vehicles per minute");
+        mainForecastStatus.textContent = forecastMessage(latest);
       }
       drawForecast();
     }
@@ -293,13 +301,6 @@ PAGE = """<!doctype html>
       }
     }
 
-    function savedProjections(latest) {
-      return [
-        {value: forecast.carryover, color: "#fbbf24", dash: [3, 4], width: 6, radius: 5, prefix: "Previous-day"},
-        {value: latest, color: "#38bdf8", dash: [8, 4], prefix: ""}
-      ].filter(projection => projection.value);
-    }
-
     function forecastLine({value, prefix, ...style}, minutesPerPoint) {
       const pointsPerBucket = 5 / minutesPerPoint;
       const buckets = value.points.flatMap(point => Array.from({length: pointsPerBucket}, (_, i) => ({
@@ -329,22 +330,24 @@ PAGE = """<!doctype html>
       legend.hidden = !legend.childElementCount;
     }
 
-    function forecastMessage(units = "Vehicles per 5 minutes") {
-      const latest = forecast.latest ?? forecast.carryover;
-      const issued = latest && forecast.date === forecast.today
+    function forecastMessage(latest) {
+      const issued = latest
         ? `${modelName(latest.method)} forecast issued ${issueFormat.format(latest.cutoff * 1000)}` : "";
       const model = modelName(forecast.model);
       const waiting = `Waiting for the counter's next ${model} forecast`;
       const labels = {
-        current: units,
+        current: "Forecast shown as total vehicles per minute",
         insufficient: forecast.consecutive_minutes >= forecast.input_minutes ? waiting
           : `Next ${model} forecast needs ${forecast.input_minutes} consecutive completed minutes at a five-minute boundary (${forecast.consecutive_minutes}/${forecast.input_minutes} so far)`,
         training: `Waiting for ${model} training data · ${forecast.training_examples}/${forecast.minimum_training_examples} usable ${forecast.model === "prophet" ? "buckets" : "examples"}`,
-        awaiting: waiting,
-        historical: "Vehicles per 5 minutes",
-        upcoming: "Forecast for the selected date"
+        awaiting: waiting
       };
       return [issued, labels[forecast.status]].filter(Boolean).join(" · ");
+    }
+
+    function showReplayTime(cutoff) {
+      replayTime.value = issueFormat.format(cutoff * 1000);
+      replayCutoff.setAttribute("aria-valuetext", replayTime.value);
     }
 
     function drawForecast() {
@@ -358,37 +361,38 @@ PAGE = """<!doctype html>
         return;
       }
       forecastModelPicker.hidden = forecast?.status !== "historical";
-      forecastReplay.hidden = !forecast?.replay?.cutoffs.length;
-      if (!forecast) {
+      const replay = forecast?.replay?.forecast;
+      const cutoffs = forecast?.replay?.cutoffs ?? [];
+      forecastReplay.hidden = cutoffs.length === 0;
+      if (cutoffs.length) {
+        replayCutoff.max = cutoffs.length - 1;
+        replayCutoff.disabled = cutoffs.length === 1;
+        replayCutoff.valueAsNumber = Math.max(0, cutoffs.indexOf(Number(selectedReplayCutoff)));
+        showReplayTime(cutoffs[replayCutoff.valueAsNumber]);
+      }
+      if (!replay) {
         drawLegend(forecastLegend, []);
         forecastCanvas.hidden = true;
+        forecastStatus.textContent = forecast?.status === "historical"
+          ? "No forecast for this date · Insufficient training or recent data"
+          : "Select a past date to replay a forecast.";
         return;
       }
-      let message = forecastMessage();
-      const observed = [...forecast.actual, ...(forecast.replay?.following_day_actual ?? [])];
-      const lines = [{key: "count", color: "#e5e7eb", buckets: observed, step: true, label: "Observed"}];
-      lines.push(...savedProjections(forecast.latest).map(projection => forecastLine(projection, 5)));
-      let replayWindow = null;
-      if (forecast.replay?.forecast) {
-        const replay = forecast.replay.forecast;
-        const last = replay.points[replay.points.length - 1];
-        replayWindow = {start: replay.cutoff, end: last.timestamp + 300};
-        const displayEnd = dayKey(replayWindow.start) === dayKey(replayWindow.end) ? timeFormat : issueFormat;
-        replayWindowLabel.textContent = `Forecast window ${timeFormat.format(replayWindow.start * 1000)}–${displayEnd.format(replayWindow.end * 1000)} · 30 minutes`;
-        replayWindowLabel.hidden = false;
-        lines.push(forecastLine({
+      const observed = [...forecast.actual, ...forecast.replay.following_day_actual];
+      const lines = [
+        {key: "count", color: "#e5e7eb", buckets: observed, step: true, label: "Observed"},
+        forecastLine({
           value: replay, color: "#c084fc", dash: [8, 4], prefix: "Replay"
-        }, 5));
-        replayCutoff.replaceChildren(...forecast.replay.cutoffs.map(cutoff => (
-          new Option(issueFormat.format(cutoff * 1000), cutoff)
-        )));
-        replayCutoff.value = selectedReplayCutoff;
-        const error = forecast.replay.mean_absolute_error;
-        message = error === null ? "Replay · No complete target buckets to score"
-          : `Replay · Mean absolute error per 5 minutes · ${modelName(forecast.replay.forecast.method)} ${error.toFixed(1)} · Average baseline ${forecast.replay.baseline_mean_absolute_error.toFixed(1)} · ${forecast.replay.evaluated} predictions scored`;
-      } else if (forecast.status === "historical" && lines.length === 1) {
-        message = "No forecast for this date · Insufficient training or recent data";
-      }
+        }, 5)
+      ];
+      const last = replay.points[replay.points.length - 1];
+      const replayWindow = {start: replay.cutoff, end: last.timestamp + 300};
+      const displayEnd = dayKey(replayWindow.start) === dayKey(replayWindow.end) ? timeFormat : issueFormat;
+      replayWindowLabel.textContent = `Forecast window ${timeFormat.format(replayWindow.start * 1000)}–${displayEnd.format(replayWindow.end * 1000)} · 30 minutes`;
+      replayWindowLabel.hidden = false;
+      const error = forecast.replay.mean_absolute_error;
+      const message = error === null ? "Replay · No complete target buckets to score"
+        : `Replay · Mean absolute error per 5 minutes · ${modelName(replay.method)} ${error.toFixed(1)} · Average baseline ${forecast.replay.baseline_mean_absolute_error.toFixed(1)} · ${forecast.replay.evaluated} predictions scored`;
       forecastStatus.textContent = `${forecast.date} · ${forecast.timezone} · ${message}`;
       drawLegend(forecastLegend, lines);
       drawChart(forecastCanvas, lines, 300, replayWindow);
@@ -455,8 +459,11 @@ PAGE = """<!doctype html>
       drawSelection();
       return refreshForecast();
     });
+    replayCutoff.addEventListener("input", () => {
+      showReplayTime(forecast.replay.cutoffs[replayCutoff.valueAsNumber]);
+    });
     replayCutoff.addEventListener("change", () => {
-      selectedReplayCutoff = replayCutoff.value;
+      selectedReplayCutoff = String(forecast.replay.cutoffs[replayCutoff.valueAsNumber]);
       return refreshForecast(historyDate.value, selectedReplayCutoff);
     });
     forecastModel.addEventListener("change", () => {
