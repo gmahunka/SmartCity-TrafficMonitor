@@ -76,20 +76,25 @@ class WallClock:
         return time.time()
 
 
-def _flush(conn, events: list[VehicleEvent]) -> int:
-    if not events:
+def _flush(
+    conn, events: list[VehicleEvent], *, camera: str = DEFAULT_CAMERA,
+    covered_minutes: list[int] | None = None,
+) -> int:
+    if not events and not covered_minutes:
         return 0
     buckets: dict[str, dict[int, Counter]] = defaultdict(lambda: defaultdict(Counter))
+    for start in covered_minutes or ():
+        buckets[camera][start] = Counter()
     for event in events:
-        buckets[event.camera][event.minute][event.vehicle_type] += 1
+        buckets[event.camera][event.minute * 60][event.vehicle_type] += 1
     with conn:
         insert_events(conn, events, commit=False)
-        for camera, minutes in buckets.items():
+        for camera_id, minutes in buckets.items():
             rows = (
-                (minute * 60, *(counts[vehicle_type] for vehicle_type in VEHICLE_TYPES))
-                for minute, counts in minutes.items()
+                (start, *(counts[vehicle_type] for vehicle_type in VEHICLE_TYPES))
+                for start, counts in minutes.items()
             )
-            upsert_counts(conn, rows, camera=camera, commit=False)
+            upsert_counts(conn, rows, camera=camera_id, commit=False)
     return len(events)
 
 
@@ -149,8 +154,12 @@ def run(args: argparse.Namespace, stopping: threading.Event | None = None) -> No
                 if not server_thread.is_alive():
                     raise RuntimeError("Stream server stopped unexpectedly")
 
-                written = _flush(conn, _read_batch(events, timeout=1))
-                counts_changed = counts_changed or written > 0
+                # The detector queues the frame's events before recording its coverage.
+                covered = detector.coverage.take_completed(time.time())
+                written = _flush(
+                    conn, _read_batch(events, timeout=1), camera=args.camera, covered_minutes=covered,
+                )
+                counts_changed = counts_changed or written > 0 or bool(covered)
                 if stopping.is_set():
                     break
                 now = int(time.time())
@@ -178,7 +187,8 @@ def run(args: argparse.Namespace, stopping: threading.Event | None = None) -> No
             # The producer may still be finishing a frame or waiting for queue space.
             while detector.is_alive() and time.monotonic() < deadline:
                 _flush(conn, _read_batch(events, timeout=0.1))
-            _flush(conn, _read_batch(events, timeout=0))
+            covered = detector.coverage.take_completed(time.time())
+            _flush(conn, _read_batch(events, timeout=0), camera=args.camera, covered_minutes=covered)
             if detector.is_alive():
                 log.warning("detector did not stop before the queue drain deadline")
             if server_thread.ident is not None:

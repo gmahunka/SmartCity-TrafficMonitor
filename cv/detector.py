@@ -204,6 +204,32 @@ class TrackCounter:
         return counted
 
 
+class MinuteCoverage:
+    """Track gaps between successful frames, including each minute's boundaries."""
+
+    def __init__(self, stall_s: float):
+        self.stall_s = stall_s
+        self._lock = threading.Lock()
+        self._minutes: dict[int, tuple[float, float]] = {}
+
+    def record(self, timestamp: float) -> None:
+        start = int(timestamp) // 60 * 60
+        with self._lock:
+            last, max_gap = self._minutes.get(start, (start, 0.0))
+            self._minutes[start] = timestamp, max(max_gap, timestamp - last)
+
+    def take_completed(self, now: float) -> list[int]:
+        covered = []
+        with self._lock:
+            for start in tuple(self._minutes):
+                end = start + 60
+                if end <= now:
+                    last, max_gap = self._minutes.pop(start)
+                    if max(max_gap, end - last) <= self.stall_s:
+                        covered.append(start)
+        return covered
+
+
 class DetectorSource(threading.Thread):
     def __init__(self, bus, clock, url: str, camera: str = 'cam1', model: str = 'yolo26n.pt',
                  conf: float = 0.35, imgsz: int = 640, device=None,
@@ -215,6 +241,7 @@ class DetectorSource(threading.Thread):
         self.yolo = YOLO(model)
         self.bus, self.clock, self.camera = bus, clock, camera
         self.reader = FrameReader(url, loop_file, max_height)
+        self.coverage = MinuteCoverage(self.reader.stall_s)
         self.conf, self.imgsz, self.device = conf, imgsz, device
         self.counter_config = counter_config or CounterConfig()
         self.counter = TrackCounter(self.counter_config)
@@ -285,6 +312,7 @@ class DetectorSource(threading.Thread):
                                           confidence=round(conf, 3), direction=direction))
                 totals[vclass] += 1
                 self.status['events'] += 1
+            self.coverage.record(now)
             dt = time.time() - t0
             if t_prev is not None:                       # throughput, not just model speed
                 period = max(time.time() - t_prev, 1e-6)

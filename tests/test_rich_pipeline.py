@@ -7,10 +7,11 @@ from pathlib import Path
 from threading import Barrier
 
 from common.events import VehicleEvent
-from cv.detector import CounterConfig, TrackCounter
+from cv.detector import CounterConfig, MinuteCoverage, TrackCounter
 from cv.run import _flush
 from data.backup import snapshot
-from data.db import clear_db, connect, fetch_rich_counts, insert_events, upsert_counts
+from data.db import clear_db, connect, fetch_minute_totals, fetch_rich_counts, init_db, insert_events, upsert_counts
+from data.forecast import save_due_forecast
 
 
 class RichEventTests(unittest.TestCase):
@@ -60,6 +61,46 @@ class RichEventTests(unittest.TestCase):
                 self.assertEqual(fetch_rich_counts(conn, camera="cam2"), [(120, 1, 0, 0, 0, 0)])
             finally:
                 conn.close()
+
+    def test_completed_coverage_checks_start_middle_and_end(self) -> None:
+        coverage = MinuteCoverage(stall_s=20)
+        for timestamp in (
+            1, 20, 40, 59,          # Covered
+            81, 100, 119,          # Late start
+            121, 142, 160, 179,    # Stall between frames
+            181, 200, 219,         # Stalled at the end
+            301, 320, 340, 359,    # Still in progress when first checked
+        ):
+            coverage.record(timestamp)
+        self.assertEqual(coverage.take_completed(359), [0])
+        self.assertEqual(coverage.take_completed(360), [300])
+        self.assertEqual(coverage.take_completed(360), [])
+
+    def test_cv_flush_writes_quiet_minutes_for_live_forecasts(self) -> None:
+        coverage = MinuteCoverage(stall_s=20)
+        cutoff = 3600
+        start = cutoff - 45 * 60
+        with closing(sqlite3.connect(":memory:")) as conn:
+            init_db(conn)
+            for timestamp in range(start, cutoff - 60, 10):
+                coverage.record(timestamp)
+            _flush(conn, [], camera="cam2", covered_minutes=coverage.take_completed(cutoff - 60))
+            self.assertFalse(save_due_forecast(conn, "cam2", cutoff))
+
+            for timestamp in range(cutoff - 60, cutoff, 10):
+                coverage.record(timestamp)
+            covered = coverage.take_completed(cutoff)
+            _flush(conn, [], camera="cam2", covered_minutes=covered)
+            self.assertTrue(save_due_forecast(conn, "cam2", cutoff))
+            self.assertEqual(fetch_minute_totals(conn, start, cutoff, camera="cam2"),
+                             dict.fromkeys(range(start, cutoff, 60), 0))
+            self.assertEqual(fetch_rich_counts(conn), [])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM traffic_events").fetchone(), (0,))
+
+            _flush(conn, [VehicleEvent(cutoff - 1, "car", camera="cam2")])
+            _flush(conn, [], camera="cam2", covered_minutes=covered)
+            self.assertEqual(fetch_minute_totals(conn, cutoff - 60, cutoff, camera="cam2"),
+                             {cutoff - 60: 1})
 
     def test_workers_write_to_the_same_minute_concurrently(self) -> None:
         ready = Barrier(2, timeout=5)
