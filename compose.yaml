@@ -3,7 +3,7 @@ x-traffic: &traffic
   init: true
   restart: unless-stopped
   environment:
-    TZ: ${TRAFFIC_TIMEZONE:-Europe/Budapest}
+    TZ: ${TRAFFIC_TIMEZONE:-America/Los_Angeles}
   volumes:
     - traffic-data:/var/lib/traffic
   logging:
@@ -68,7 +68,7 @@ services:
       - "--db=/var/lib/traffic/traffic-multicam.db"
       - "--camera=${TRAFFIC_CAMERA:-cam1}"
       - "--forecast-model=${TRAFFIC_FORECAST_MODEL:-prophet}"
-      - "--timezone=${TRAFFIC_TIMEZONE:-Europe/Budapest}"
+      - "--timezone=${TRAFFIC_TIMEZONE:-America/Los_Angeles}"
       - "--stream-url=http://cv:8002/stream"
       - "--camera-stream=${TRAFFIC_SOURCE_CAM2:+cam2=http://cv-cam2:8002/stream}"
       - "--allow-clear=${TRAFFIC_ALLOW_CLEAR:-false}"

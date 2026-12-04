@@ -428,7 +428,7 @@ PAGE = """<!doctype html>
         const data = await response.json();
         if (request !== historyRequest) return;
         setHistory(data.buckets);
-        status.textContent = `Updated ${new Date().toLocaleTimeString()} · ${data.buckets.length} completed minutes`;
+        status.textContent = `Updated ${new Date().toLocaleTimeString(undefined, { timeZone })} · ${data.buckets.length} completed minutes`;
       } catch (error) {
         if (request !== historyRequest) return;
         status.textContent = `Unable to load data: ${error.message}`;
@@ -502,8 +502,8 @@ app.state.forecast_model = DEFAULT_FORECAST_MODEL
 app.state.allow_clear = True
 
 
-def format_datetime(timestamp: int) -> str:
-    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+def format_datetime(timestamp: int, zone: ZoneInfo) -> str:
+    return datetime.fromtimestamp(timestamp, zone).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _selected_camera(app: FastAPI, camera: str | None) -> str:
@@ -581,13 +581,14 @@ def health(request: Request) -> dict:
 @app.get("/dashboard/data")
 def dashboard_data(request: Request, camera: str | None = None) -> dict:
     camera = _selected_camera(request.app, camera)
-    with closing(connect_readonly(request.app.state.db_path)) as conn:
+    state = request.app.state
+    with closing(connect_readonly(state.db_path)) as conn:
         rows = fetch_completed_counts(conn, camera=camera)
     return {
         "buckets": [
             {
                 "timestamp": timestamp,
-                "date": format_datetime(timestamp),
+                "date": format_datetime(timestamp, state.time_zone),
                 "car": car,
                 "bus": bus,
                 "truck": truck,

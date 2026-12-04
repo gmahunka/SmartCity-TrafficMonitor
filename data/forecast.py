@@ -11,7 +11,7 @@ from common.events import DEFAULT_CAMERA as DEFAULT_CAMERA
 from data.db import fetch_forecast_ranges, fetch_forecasts, fetch_minute_totals, insert_forecast
 from data.prophet_model import predict_prophet
 
-DEFAULT_TIME_ZONE = "Europe/Budapest"
+DEFAULT_TIME_ZONE = "America/Los_Angeles"
 DEFAULT_FORECAST_MODEL = "prophet"
 FORECAST_MODELS = ("prophet", "ridge_ar")
 MINUTE = 60

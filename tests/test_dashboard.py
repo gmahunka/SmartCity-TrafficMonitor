@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -33,11 +34,12 @@ class DashboardPageTests(unittest.TestCase):
         from dashboard.app import app, dashboard_data
         from starlette.requests import Request
 
+        winter = int(datetime(2024, 1, 1, 7, tzinfo=timezone.utc).timestamp())
+        summer = int(datetime(2024, 7, 1, 7, tzinfo=timezone.utc).timestamp())
         with tempfile.TemporaryDirectory() as folder:
             db_path = Path(folder) / "traffic.db"
             with closing(connect(db_path)) as conn:
-                upsert_counts(conn, [(1, 4, 1, 0, 0, 2)])
-            app.state.db_path = db_path
+                upsert_counts(conn, [(winter, 4, 1, 0, 0, 2), (summer, 0, 0, 0, 0, 1)])
 
             request = Request(
                 {
@@ -47,10 +49,16 @@ class DashboardPageTests(unittest.TestCase):
                     "app": app,
                 }
             )
-            response = dashboard_data(request)
+            with patch.object(app.state, "db_path", db_path):
+                response = dashboard_data(request)
 
         self.assertEqual(response["buckets"][0]["car"], 4)
         self.assertEqual(response["buckets"][0]["bicycle"], 2)
+        self.assertEqual([bucket["timestamp"] for bucket in response["buckets"]], [winter, summer])
+        self.assertEqual(
+            [bucket["date"] for bucket in response["buckets"]],
+            ["2023-12-31 23:00:00", "2024-07-01 00:00:00"],
+        )
 
     def test_clear_endpoint_removes_events_and_buckets(self) -> None:
         from common.events import VehicleEvent
